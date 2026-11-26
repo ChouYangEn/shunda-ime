@@ -86,6 +86,14 @@
   直接把那條邊的文字換成正確的字、分數不變，分段因此完全不受影響。大寫縮寫、camelCase、我的詞庫、
   `en_terms.txt` 的字一律不改。顯示：`EN` 的文字和按鍵不同就是改過的，面板琥珀色 ↺、提示列「更正 teh → the」；
   候選窗第二個是原樣，選了會學進我的詞庫，之後不再改。沒有自動改的字（在最後、黏著注音），↓ 也列出更正
+- **速度**：每一鍵都整段重解，所以每條邊的固定成本要低。轉移分數查表（`Decoder._tables`，依 `Weights` 建）；
+  英文字的分數與更正結果（`_en_score_cached`、`_en_fix_cached`）快取到詞庫換代（`Lexicon.generation`）為止；
+  英文掃描逐字累加字串，不再每個前綴重新 `join`。詞庫那邊，系統詞庫是唯讀的，讀過的（`system_phrases`、
+  `_system_prefix`、`_system_en`、`_system_completions`、倉頡）永遠留著；`invalidate()` 只重建我的詞庫參與的快取
+  ——以前選字、學習後全部清空，下一鍵的解碼慢四倍。改動解碼器時用「改之前錄下輸出、改之後逐筆比對」驗證一模一樣。
+  學習走 `Lexicon.learn`：`UserDict._reload_one` 只讀回那一筆（已在記憶體裡的 `Entry` 原地更新，索引裡拿著它的不必動），
+  新詞才加進各個索引，然後只清分數快取（`_clear_scores`）。以前是 `_load()` 全部重讀加 `invalidate()` 全部重建，
+  成本跟詞庫大小成正比。`tests/test_memory.py` 比對「增量」與「全部重讀」的結果一模一樣。`user.db` 用 WAL + `synchronous=NORMAL`。
 - `decode(allow_english=False)` = 純中文模式：不產生 `EN` 邊，上排數字鍵只當注音（數字只來自數字鍵盤）。
 - `zh_alternatives()` 列出某位置起的所有中文讀法，供候選窗做「英文 → 中文」的跨類別換字。
 - 標點：`config.halfwidth_symbols` 中的符號鍵以半形為首選，其餘全形；`PUNCT_VARIANTS` 是候選窗的相關符號。
@@ -101,13 +109,17 @@
 - 顯示用的每個字元（unit）都對應一段按鍵；中文一字 = 一個音節的按鍵，其他種類一字 = 一鍵。游標永遠停在 unit 邊界。
 - 送出時機：`Enter`、全形子句標點（，。？！：；，含 `Ctrl+符號` 打出的）、超過 `max_buffer_chars`
   時送出最舊的部分（尚在打的音節期間不觸發；觸發時送到上限以下 10 字，減少部分送出次數）、切換模式。
+  部分送出（標點、字數上限）一律**照畫面一次送出**（`_commit_up_to`），剩下的鍵用 `_delete_range` 的穩定模式保住
+  原本的判讀。以前是一段一段送、每送一段就重新解碼剩下的鍵——剩下的字沒有左邊的上下文，「我摸」的 `ai␣`
+  單獨看是英文 ai，於是在按標點的那一刻變字。
 - 符號鍵（`engine/punct.py`）：預設風格 `keycap`——單按／Shift 打鍵帽上的符號，`Ctrl(+Shift)+符號` 打中文標點，
   同一個鍵四種按法不重複；`Ctrl` 組合只在中文側模式攔截，逐格可改（`punct_overrides`，空字串＝交給程式）。
 - **組字中交給程式的鍵**（`Session._for_the_app`）：Ctrl/Alt 組合、F 鍵、Shift+Insert、`VK_PACKET`……先 `commit_all()`
   再讓 `key_down` 回傳 False。libIME 的 `OnKeyDown` 以 `onKeyDown` 的回傳值當 `pfEaten`，所以同一個按鍵內就能
   「先送出、再放行」。組字中點過滑鼠（`text_service._clicked_while_composing`）：下一鍵先把舊組字送出在原處。
 - **Backspace／Delete**（`_delete_unit` → `_delete_range`）：只刪看得到的一個字，連同緊貼著它的被略過雜鍵；
-  刪完若其他字的判讀改變，就把舊的判讀釘住（只釘有變的段落，`_parts_outside`）。未完成的注音不釘。
+  刪完若其他字的判讀改變，就把舊的判讀釘住（只釘有變的段落，`_keep_as_shown` → `_parts_outside`）。未完成的注音不釘。
+  游標在中間打標點也走 `_keep_as_shown`（「一段按鍵換成 N 個新鍵，其餘照畫面」）；那時未完成音節的字母當一般文字釘住。
 - **復原**：`_checkpoint()` 在每個編輯前存 (keys, pins, cursor)；打字以一個字為一步（聲調鍵、空白、標點結束一步）。
   `Ctrl+Z`／`Ctrl+Y` 與修正模式的 `u` 共用；自動送出後作廢。
 - `view()` 回傳前端需要的一切（組字字串、游標、送出字串、候選、提示、Tab 建議、模式）；**呼叫後會清空待送出字串**，每個事件只呼叫一次。

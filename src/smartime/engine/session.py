@@ -13,6 +13,7 @@ fixed with the candidate window.
 
 from __future__ import annotations
 
+import itertools
 import time
 from dataclasses import dataclass, field, replace
 from functools import partial
@@ -371,8 +372,8 @@ class Session(CorrectionMixin):
         self._shift_scan = 0
         # Undo inside the composition (Ctrl+Z / Ctrl+Y, and u in correction
         # mode): (keys, pins, cursor, joints) before each edit.
-        self._history: list[tuple[list[Key], list[Segment], int, list[int]]] = []
-        self._redo: list[tuple[list[Key], list[Segment], int, list[int]]] = []
+        self._history: list[tuple[list[Key], list[Segment], int, list[int], int | None]] = []
+        self._redo: list[tuple[list[Key], list[Segment], int, list[int], int | None]] = []
         self._typing_run = False  # the last step is a run of typing that may still grow
         self.hand_back: KeyInput | None = None  # see key_down / take_hand_back
         self.smart: Smart | None = None  # 超智慧推薦 (experimental)
@@ -770,10 +771,12 @@ class Session(CorrectionMixin):
             self._move_unit(+1)
         elif vk == VK_HOME:
             self._typing_run = False
+            self._end_run()
             self.cursor = 0
             self._refresh()
         elif vk == VK_END:
             self._typing_run = False
+            self._end_run()
             self.cursor = len(self.keys)
             self._refresh()
         elif vk in (VK_UP, VK_DOWN):
@@ -799,7 +802,7 @@ class Session(CorrectionMixin):
         punctuation completes something."""
         if typing and self._typing_run:
             return
-        self._history.append((list(self.keys), list(self.pins), self.cursor, list(self.joints)))
+        self._history.append((list(self.keys), list(self.pins), self.cursor, list(self.joints), self._run_end))
         del self._history[:-100]
         self._redo.clear()
         self._typing_run = typing
@@ -815,9 +818,11 @@ class Session(CorrectionMixin):
         if not source:
             self._notice = empty
             return False
-        target.append((list(self.keys), list(self.pins), self.cursor, list(self.joints)))
-        self.keys, self.pins, self.cursor, self.joints = source.pop()
-        self._run_end = None
+        target.append((list(self.keys), list(self.pins), self.cursor, list(self.joints), self._run_end))
+        # where keys were being typed in the middle is part of the state: an
+        # unfinished syllable there reads differently without it, and undo +
+        # redo did not bring back what was on screen (gji多… came back 說多…)
+        self.keys, self.pins, self.cursor, self.joints, self._run_end = source.pop()
         self.cand = None
         if not self.keys:
             history, redo = self._history, self._redo
@@ -861,13 +866,19 @@ class Session(CorrectionMixin):
         self._run_end = pos + 1 if (continuing or middle or self._retype_at is not None) else None
         self.cursor = pos + 1
         self._redecode()
-        if hold_before and not middle and not self.correcting:
+        if hold_before and not self.correcting:
             # Reported: 「剛剛都看對了，結果因為標點符號他立刻更換，反而改錯」.
             # The mark closes the sentence, and decoding a closed end may
             # read the words before it differently — in the instant it is
             # sent, with no chance to see it. What was read is what is sent —
             # English, skipped keys and raw letters too (see _hold_outside).
-            self._hold_outside(pos, pos + 1, old, exact=True)
+            if middle:
+                # typed between two characters: neither side changes either
+                # (the 正名 of the「正。名」typed into it became 政。明, and a
+                # mark after the g of git dropped the g)
+                self._keep_as_shown(old, pos, pos, 1)
+            else:
+                self._hold_outside(pos, pos + 1, old, exact=True)
         if not middle and not self.correcting:
             self._check_retype()
         here = next((s for s in self.decoding.segments if s.start <= pos < s.end), None)
@@ -904,17 +915,26 @@ class Session(CorrectionMixin):
         self._commit_overflow()
 
     def _commit_up_to(self, pos: int) -> None:
-        """Commit every segment that ends at or before key ``pos``."""
-        while self.decoding.segments:
-            first = self.decoding.segments[0]
-            if first.end > pos:
-                break
-            self._commit += first.text
-            self._text_here += first.text
-            self._delete_keys(0, first.end)
-            pos -= first.end
-            self._forget_history()
-            self._redecode()
+        """Commit every segment that ends at or before key ``pos`` — all at
+        once, exactly as on screen.
+
+        It used to send one segment, decode what was left, and send the
+        next: the rest was read again without the words before it, in the
+        instant it was sent. 我摸， went out as 我ai (摸's keys ``ai␣`` are
+        the English *ai* on their own), 本面就麼一隻 as 本面就ai一隻 (user,
+        after three fixes that only looked at the decode *before* the cut:
+        「打標點的那一瞬間會變換…原本我看文字都對了」)."""
+        done = list(itertools.takewhile(lambda s: s.end <= pos, self.decoding.segments))
+        if not done:
+            return
+        if done[-1].end >= len(self.keys):
+            self.commit_all()
+            return
+        text = "".join(s.text for s in done)
+        self._commit += text
+        self._text_here += text
+        self._delete_range(0, done[-1].end)  # what is left stays as it was on screen
+        self._forget_history()
 
     def _delete_keys(self, a: int, b: int) -> None:
         del self.keys[a:b]
@@ -1039,22 +1059,40 @@ class Session(CorrectionMixin):
             self._reset_buffer()
             return
         self._redecode()
-        if not stable:
-            return
-        width = b - a
+        if stable:
+            self._keep_as_shown(old, a, b, 0)
+
+    def _keep_as_shown(self, old, a: int, b: int, added: int) -> None:
+        """Keys [a, b) of ``old`` were replaced by ``added`` new keys at
+        ``a`` (a deletion: none; a mark typed into the middle: one). Every
+        other character stays exactly as it was on screen, and no hidden
+        stray key comes back. Where the decoder would read something
+        differently, the old reading is pinned (only there).
+
+        The raw letters of an unfinished syllable are not pinned after a
+        deletion (they are still being typed); around a typed mark they are
+        kept as the letters they were (p|t with a mark between: the p went)."""
+        delta = added - (b - a)
         expected = [(s, e, ch) for s, e, ch, _ in old.units() if e <= a] + \
-                   [(s - width, e - width, ch) for s, e, ch, _ in old.units() if s >= b]
-        hidden = {(s.start - (width if s.start >= b else 0)) for s in old.segments
+                   [(s + delta, e + delta, ch) for s, e, ch, _ in old.units() if s >= b]
+        hidden = {(s.start + (delta if s.start >= b else 0)) for s in old.segments
                   if s.kind is Kind.DROP and (s.end <= a or s.start >= b)}
+        new_end = a + added
 
         def matches() -> bool:
             dec = self.decoding
             now_hidden = {s.start for s in dec.segments if s.kind is Kind.DROP}
-            return [(s, e, ch) for s, e, ch, _ in dec.units()] == expected and hidden <= now_hidden
+            # by segment: a word read differently can spill over the new keys
+            # (gite， made a whole word, corrected to gitea: five characters)
+            shown = [u for seg in dec.segments if not (a <= seg.start and seg.end <= new_end)
+                     for u in seg.units()]
+            return shown == expected and hidden <= now_hidden
 
         if matches():
             return
-        parts = [p for seg in old.segments for p in _parts_outside(seg, a, b) if p.kind is not Kind.PENDING]
+        parts = [p if p.kind is not Kind.PENDING else replace(p, kind=Kind.LITERAL)
+                 for seg in old.segments for p in _parts_outside(seg, a, b, delta)
+                 if p.kind is not Kind.PENDING or added]
         current = {(s.start, s.end, s.text, s.kind) for s in self.decoding.segments}
         for only_changed in (True, False):
             fixed = [p for p in parts if not (only_changed and (p.start, p.end, p.text, p.kind) in current)]
@@ -1064,10 +1102,27 @@ class Session(CorrectionMixin):
             if matches():
                 return
 
+    def _end_run(self) -> None:
+        """Typing in the middle of the text stops here (the cursor moves
+        away, correction mode). Half a syllable may stand where the keys are
+        being typed and nowhere else inside the text, so the next decode
+        would drop the letters that were on screen: Home, w, End, Esc and the
+        w was gone. They stay as the letters they were."""
+        end = self._run_end
+        self._run_end = None
+        if end is None or end >= len(self.keys):
+            return
+        half = [replace(seg, kind=Kind.LITERAL, pinned=True) for seg in self.decoding.segments
+                if seg.kind is Kind.PENDING and seg.end == end]
+        if half:
+            self.pins = sorted([p for p in self.pins if all(p.end <= h.start or p.start >= h.end for h in half)]
+                               + half, key=lambda p: p.start)
+            self._redecode()
+
     def _move_unit(self, delta: int) -> None:
         self._typing_run = False  # typing somewhere else is a new undo step
         self._retype_at = None
-        self._run_end = None
+        self._end_run()
         units = self.decoding.units()
         if delta < 0:
             prev = [a for a, b, _, _ in units if b <= self.cursor]
@@ -1090,15 +1145,17 @@ class Session(CorrectionMixin):
         if len(self.decoding.units()) <= limit or not segs or segs[-1].kind is Kind.PENDING:
             return
         target = max(limit // 2, limit - 10)
-        while len(self.decoding.units()) > target and len(self.decoding.segments) > 1:
-            first = self.decoding.segments[0]
-            if first.end > self.cursor:
+        # whole segments from the left, before the cursor, keeping at least
+        # one; sent in one go, as on screen (see _commit_up_to)
+        all_units = self.decoding.units()
+        left, cut = len(all_units), 0
+        for seg in segs[:-1]:
+            if left <= target or seg.end > self.cursor:
                 break
-            self._commit += first.text
-            self._text_here += first.text
-            self._delete_keys(0, first.end)
-            self._forget_history()
-            self._redecode()
+            left -= sum(1 for u in all_units if seg.start <= u[0] < seg.end)
+            cut = seg.end
+        if cut:
+            self._commit_up_to(cut)
 
     def _reset_buffer(self) -> None:
         self._learned_here = []
@@ -1861,12 +1918,11 @@ class Session(CorrectionMixin):
         if user is None or not self.cfg.learn or practice.active():
             return False  # 練習場: the sentences are made up, nothing to learn from them
         if seg.kind is Kind.ZH:
-            new = user.learn(seg.text, "-".join(seg.readings), "zh", origin)
+            new = self.engine.lexicon.learn(seg.text, "-".join(seg.readings), "zh", origin)
         elif seg.kind is Kind.EN:
-            new = user.learn(seg.text.lower(), "", "en", origin)
+            new = self.engine.lexicon.learn(seg.text.lower(), "", "en", origin)
         else:
             return False
-        self.engine.lexicon.invalidate()
         if new and origin == "fix":
             # provisional: a later fix in the same sentence may replace the
             # character this pair was built around (see _prune_learned)
@@ -2860,6 +2916,7 @@ class Session(CorrectionMixin):
             self._accept_quick(sug)
             return
         self._checkpoint()
+        old = self.decoding
         start = len(self.keys)
         self.keys.extend(sug.keys)
         pin = sug.pin
@@ -2869,6 +2926,9 @@ class Session(CorrectionMixin):
         assert pin.end == start + len(sug.keys)
         self._learn(pin, origin="tab")  # positive feedback: accepted continuations rank higher
         self._redecode()
+        # Tab adds a word and changes nothing before it: the new context read
+        # 的是機 + 會 as 的視機會, 后羿 + 婷 as 後羿婷
+        self._hold_outside(pin.start, pin.end, old, exact=True)
         self._commit_overflow()
 
 
@@ -2895,15 +2955,18 @@ def _shift_segment(seg: Segment, delta: int) -> Segment:
     )
 
 
-def _parts_outside(seg: Segment, a: int, b: int) -> list[Segment]:
-    """The pieces of ``seg`` outside the deleted keys [a, b), positioned for
-    the buffer after the deletion, as pins. A Chinese phrase splits only at
-    syllable edges; everything else has one character per key."""
-    width = b - a
+def _parts_outside(seg: Segment, a: int, b: int, delta: int | None = None) -> list[Segment]:
+    """The pieces of ``seg`` outside keys [a, b), as pins, positioned for the
+    buffer after those keys were replaced: everything from ``b`` on moves by
+    ``delta`` (a deletion: a - b, the default; one key typed at a == b: +1).
+    A Chinese phrase splits only at syllable edges; everything else has one
+    character per key."""
+    if delta is None:
+        delta = a - b
     if seg.end <= a:
         return [replace(seg, pinned=True)]
     if seg.start >= b:
-        return [replace(_shift_segment(seg, -width), pinned=True)]
+        return [replace(_shift_segment(seg, delta), pinned=True)]
     out = []
     if seg.kind is Kind.ZH:
         if seg.start < a and a in seg.bounds:
@@ -2912,13 +2975,15 @@ def _parts_outside(seg: Segment, a: int, b: int) -> list[Segment]:
                                bounds=seg.bounds[:k + 1], pinned=True))
         if seg.end > b and b in seg.bounds:
             k = seg.bounds.index(b)
-            out.append(replace(seg, start=a, end=seg.end - width, text=seg.text[k:], readings=seg.readings[k:],
-                               bounds=tuple(x - width for x in seg.bounds[k:]), pinned=True))
+            out.append(replace(seg, start=b + delta, end=seg.end + delta, text=seg.text[k:],
+                               readings=seg.readings[k:], bounds=tuple(x + delta for x in seg.bounds[k:]),
+                               pinned=True))
     elif seg.kind is not Kind.DROP:
         if seg.start < a:
             out.append(replace(seg, end=a, text=seg.text[:a - seg.start], pinned=True))
         if seg.end > b:
-            out.append(replace(seg, start=a, end=seg.end - width, text=seg.text[b - seg.start:], pinned=True))
+            out.append(replace(seg, start=b + delta, end=seg.end + delta, text=seg.text[b - seg.start:],
+                               pinned=True))
     return out
 
 

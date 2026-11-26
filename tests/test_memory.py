@@ -284,26 +284,29 @@ def test_ctrl_d_adds_the_typed_name_with_a_category_note(mem_session):
 def test_ctrl_d_adds_an_english_word_as_typed(mem_session, user):
     """「英文版本的 Ctrl+D 也要可以用」: the word before the cursor, exactly as
     typed — the IME's own changes to it (a dropped last letter, a one-slip
-    correction) are what the user is overruling."""
-    _, v = run(mem_session, "venv ")
-    assert v.composition == "ven "  # the stray-key drop ate the last letter
+    correction) are what the user is overruling.
+    (venv was the example until 0.11.0 put it in the word list.)
+    """
+    _, v = run(mem_session, "argv ")
+    assert v.composition == "arg "  # the stray-key drop ate the last letter
     _, v = run(mem_session, "{C-d}")
-    assert v.notice == "已加入詞庫：venv（常用英文）"
-    assert v.composition == "venv "  # read again with the word known: whole
-    assert user.en["venv"].category == "常用英文"
+    assert v.notice == "已加入詞庫：argv（常用英文）"
+    assert v.composition == "argv "  # read again with the word known: whole
+    assert user.en["argv"].category == "常用英文"
     run(mem_session, "{ENTER}")
     # next time it comes out whole without help, also next to Chinese
-    _, v = run(Session(mem_session.engine), "venv ")
-    assert v.composition == "venv "
-    _, v = run(Session(mem_session.engine), "ji3venv ")
-    assert v.composition == "我venv "
+    _, v = run(Session(mem_session.engine), "argv ")
+    assert v.composition == "argv "
+    _, v = run(Session(mem_session.engine), "ji3argv ")
+    assert v.composition == "我argv "
 
 
 def test_ctrl_d_keeps_a_dropped_first_letter_and_undoes_an_autocorrect(mem_session, user):
-    _, v = run(mem_session, "pnpm ")
+    # cnpm: pnpm until 0.11.0 put it in the word list
+    _, v = run(mem_session, "cnpm ")
     assert v.composition == "npm "
     _, v = run(mem_session, "{C-d}")
-    assert v.composition == "pnpm " and "pnpm" in user.en
+    assert v.composition == "cnpm " and "cnpm" in user.en
     run(mem_session, "{ENTER}")
     _, v = run(mem_session, "wrold ")
     assert v.composition == "world "  # 英文打錯自動更正
@@ -341,10 +344,10 @@ def test_ctrl_d_before_chinese_ignores_a_trailing_stray_key(mem_session, user):
 
 
 def test_add_word_in_correction_mode_takes_the_english_word_under_the_cursor(mem_session, user):
-    _, v = run(mem_session, "ji3venv {ESC}")
-    assert v.composition == "我ven " and v.correcting
+    _, v = run(mem_session, "ji3argv {ESC}")
+    assert v.composition == "我arg " and v.correcting
     _, v = run(mem_session, "a")  # the cursor stops on the word: a adds it, as typed
-    assert v.composition == "我venv " and v.correcting and "venv" in user.en
+    assert v.composition == "我argv " and v.correcting and "argv" in user.en
     # Ctrl+D does the same there and stays in correction mode
     _, v = run(mem_session, "{LEFT}{C-d}")
     assert v.notice == "已加入詞庫：我（人工加入）" and v.correcting
@@ -793,3 +796,65 @@ def test_cleanup_suggestions_rules(tmp_path):
     assert u.lookup("開新", "ㄎㄞ-ㄒㄧㄣ") is None and u.lookup("跟屎", "ㄍㄣ-ㄕˇ") is None
     assert [r["phrase"] for r in u.cleanup_suggestions(is_word, fix, now=now)["rows"]] == ["今天", "teh"]
     u.close()
+
+
+# ------------------------------------------------------------- speed
+def test_learning_keeps_what_was_read_from_the_system_lexicon(mem_engine, user):
+    """Learning a word used to drop every cache, the system lexicon's too,
+    and the keys right after a pick decoded about four times slower
+    (「之前就跟妳說會有點卡」). Only what my dictionary takes part in is
+    rebuilt; what changed is still seen at once."""
+    lex = mem_engine.lexicon
+    old = dict(lex.phrases("ㄕˋ-ㄊㄨˊ"))
+    lex.completions("㜣")
+    hits = lex.system_phrases.cache_info().currsize
+    before = lex.generation
+    user.learn("視圖", "ㄕˋ-ㄊㄨˊ", "zh", "pick")
+    lex.invalidate()
+    assert lex.generation == before + 1
+    assert lex.system_phrases.cache_info().currsize == hits  # kept
+    assert dict(lex.phrases("ㄕˋ-ㄊㄨˊ"))["視圖"] > old.get("視圖", -99.0)  # my memory, right away
+    assert lex.completions("㜣") == []
+    user.learn("㜣後", "ㄖㄢˊ-ㄏㄡˋ", "zh", "fix")  # (a rare character: nothing else starts with it)
+    lex.invalidate()
+    assert [p for p, _, _ in lex.completions("㜣")] == ["㜣後"]
+    assert lex.has_reading_prefix("ㄖㄢˊ")
+
+
+def test_the_decoder_drops_its_word_caches_with_my_dictionary(mem_engine, user):
+    """The decoder keeps each English word's score and correction; a word I
+    keep as typed must stop being corrected at once."""
+    from smartime.engine.decoder import Key
+
+    dec = mem_engine.decoder
+    keys = [Key(c) for c in "teh "]
+    assert dec.decode(keys).text == "the "
+    user.learn("teh", "", "en", "keep")
+    mem_engine.lexicon.invalidate()
+    assert dec.decode(keys).text == "teh "
+
+
+def test_learning_one_word_updates_the_indexes_like_a_full_reload(mem_engine, user):
+    """Lexicon.learn updates only the entry it counted (a full reload grew
+    with the dictionary: ~30 ms a pick at 10,000 words, plus the lexicon's
+    own rebuild). Whatever it does must equal reading everything again."""
+    lex = mem_engine.lexicon
+    words = [("視圖", "ㄕˋ-ㄊㄨˊ", "zh"), ("我們", "ㄨㄛˇ-ㄇㄣ˙", "zh"), ("㜣後", "ㄖㄢˊ-ㄏㄡˋ", "zh"),
+             ("視圖表格", "ㄕˋ-ㄊㄨˊ-ㄅㄧㄠˇ-ㄍㄜˊ", "zh"), ("m_index", "", "en"), ("hello", "", "en")]
+
+    def state():
+        return (sorted((k, sorted(v)) for k, v in lex._user_text.items()),
+                sorted((k, sorted((p, r, e.count) for p, r, e in v)) for k, v in lex._user_by_first.items()),
+                sorted((k, sorted(v)) for k, v in lex._user_plain.items()),
+                sorted((k, sorted(v)) for k, v in lex._user_abbr.items()),
+                dict(lex.identifiers), lex.max_phrase_syllables, sorted(user.prefixes),
+                [lex.phrases(r) for _, r, k in words if k == "zh"], lex.completions("視"), lex.completions("㜣"),
+                lex.en_score("hello"), lex.has_reading_prefix("ㄕˋ-ㄊㄨˊ-ㄅㄧㄠˇ"))
+
+    for round_ in range(3):
+        for phrase, reading, kind in words[round_:]:
+            assert lex.learn(phrase, reading, kind, "pick") == (round_ == 0)  # new only the first time
+        incremental = state()
+        user._load()
+        lex.invalidate()
+        assert incremental == state()
